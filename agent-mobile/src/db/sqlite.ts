@@ -121,6 +121,22 @@ export const setStoredAgentId = async (agentId: string) => {
   );
 };
 
+export const getStoredServer = async (): Promise<'main' | 'vendor2'> => {
+  const database = getDb();
+  const row: any = await database.getFirstAsync(
+    "SELECT value FROM meta WHERE key = 'current_server'"
+  );
+  return row?.value === 'vendor2' ? 'vendor2' : 'main';
+};
+
+export const setStoredServer = async (server: 'main' | 'vendor2') => {
+  const database = getDb();
+  await database.runAsync(
+    "INSERT OR REPLACE INTO meta (key, value) VALUES ('current_server', ?)",
+    [server]
+  );
+};
+
 // Wipe all properties and delete database records safely
 export const clearPropertiesCache = async () => {
   const database = getDb();
@@ -425,7 +441,7 @@ export const setStoredVersion = async (version: string) => {
 };
 
 // Retrieve persistent auth credentials from SQLite meta table
-export const getStoredAuth = async (): Promise<{ user: any; token: string } | null> => {
+export const getStoredAuth = async (): Promise<{ user: any; token: string; server?: 'main' | 'vendor2' } | null> => {
   const database = getDb();
   try {
     const row: any = await database.getFirstAsync(
@@ -441,11 +457,11 @@ export const getStoredAuth = async (): Promise<{ user: any; token: string } | nu
 };
 
 // Save persistent auth credentials to SQLite meta table
-export const setStoredAuth = async (user: any, token: string): Promise<void> => {
+export const setStoredAuth = async (user: any, token: string, server: 'main' | 'vendor2' = 'main'): Promise<void> => {
   const database = getDb();
   await database.runAsync(
     "INSERT OR REPLACE INTO meta (key, value) VALUES ('auth_data', ?)",
-    [JSON.stringify({ user, token })]
+    [JSON.stringify({ user, token, server })]
   );
 };
 

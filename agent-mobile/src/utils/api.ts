@@ -1,8 +1,10 @@
-import useAuthStore from '../store/authStore';
+import useAuthStore, { ServerEnvironment } from '../store/authStore';
 
 import Constants from 'expo-constants';
 
-const getApiBaseUrl = (): string => {
+const VENDOR2_API_URL = 'https://fieldwatt.onrender.com';
+
+const getMainApiBaseUrl = (): string => {
   const isDevMode = typeof __DEV__ !== 'undefined' && __DEV__;
   // Running in Expo Go local dev
   if (isDevMode && Constants.expoConfig?.hostUri) {
@@ -19,18 +21,27 @@ const getApiBaseUrl = (): string => {
   return process.env.EXPO_PUBLIC_API_URL || 'https://fieldwatt-backend.onrender.com';
 };
 
+export const getApiBaseUrl = (serverOverride?: ServerEnvironment): string => {
+  const server = serverOverride || useAuthStore.getState().server || 'main';
+  if (server === 'vendor2') {
+    return VENDOR2_API_URL;
+  }
+  return getMainApiBaseUrl();
+};
+
 export const API_BASE_URL = getApiBaseUrl();
 
 export const apiRequest = async (endpoint: string, options: any = {}) => {
   const token = useAuthStore.getState().token;
-  
+  const baseUrl = getApiBaseUrl();
+
   const headers = {
     'Content-Type': 'application/json',
     ...(token && { Authorization: `Bearer ${token}` }),
     ...options.headers,
   };
 
-  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+  const response = await fetch(`${baseUrl}${endpoint}`, {
     ...options,
     headers,
   });

@@ -153,6 +153,14 @@ export const setStoredAgentId = async (agentId: string) => {
   localStorage.setItem('fieldwatt_current_agent_id', agentId);
 };
 
+export const getStoredServer = async (): Promise<'main' | 'vendor2'> => {
+  return localStorage.getItem('fieldwatt_current_server') === 'vendor2' ? 'vendor2' : 'main';
+};
+
+export const setStoredServer = async (server: 'main' | 'vendor2') => {
+  localStorage.setItem('fieldwatt_current_server', server);
+};
+
 export const clearPropertiesCache = async () => {
   localStorage.removeItem('fieldwatt_properties');
   localStorage.removeItem('fieldwatt_readings_queue');
@@ -178,13 +186,13 @@ export const setStoredVersion = async (version: string) => {
   localStorage.setItem('fieldwatt_app_build_version', version);
 };
 
-export const getStoredAuth = async (): Promise<{ user: any; token: string } | null> => {
+export const getStoredAuth = async (): Promise<{ user: any; token: string; server?: 'main' | 'vendor2' } | null> => {
   const data = localStorage.getItem('fieldwatt_auth');
   return data ? JSON.parse(data) : null;
 };
 
-export const setStoredAuth = async (user: any, token: string): Promise<void> => {
-  localStorage.setItem('fieldwatt_auth', JSON.stringify({ user, token }));
+export const setStoredAuth = async (user: any, token: string, server: 'main' | 'vendor2' = 'main'): Promise<void> => {
+  localStorage.setItem('fieldwatt_auth', JSON.stringify({ user, token, server }));
 };
 
 export const clearStoredAuth = async (): Promise<void> => {

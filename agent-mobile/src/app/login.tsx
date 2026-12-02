@@ -2,9 +2,9 @@ import React, { useState } from 'react';
 import { StyleSheet, Text, View, TextInput, TouchableOpacity, ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import useAuthStore from '../store/authStore';
+import useAuthStore, { ServerEnvironment } from '../store/authStore';
 import api from '../utils/api';
-import { initDb, saveProperties, getCachedProperties, getStoredAgentId, setStoredAgentId, clearPropertiesCache, setStoredAuth } from '../db/sqlite';
+import { initDb, saveProperties, getCachedProperties, getStoredAgentId, setStoredAgentId, getStoredServer, setStoredServer, clearPropertiesCache, setStoredAuth } from '../db/sqlite';
 
 export default function LoginScreen() {
   const [phone, setPhone] = useState('');
@@ -15,7 +15,14 @@ export default function LoginScreen() {
   const [passFocused, setPassFocused] = useState(false);
   
   const login = useAuthStore(state => state.login);
+  const server = useAuthStore(state => state.server);
+  const setServer = useAuthStore(state => state.setServer);
   const useRouterInstance = useRouter();
+
+  const handleSelectServer = (nextServer: ServerEnvironment) => {
+    setServer(nextServer);
+    setError('');
+  };
 
   const handleLogin = async () => {
     if (!phone || !password) {
@@ -26,24 +33,28 @@ export default function LoginScreen() {
     setError('');
     setLoading(true);
 
+    const selectedServer = server || 'main';
+
     try {
+      setServer(selectedServer);
       const data = await api.post('/auth/agent/login', { phone, password });
       
       // Save auth details in global store (memory)
-      login(data.user, data.token);
+      login(data.user, data.token, selectedServer);
 
       // Initialize local database
       await initDb();
 
-      // ─── CRITICAL: Agent Identity Check ───────────────────────────────────
-      // If a different agent logs in on this device, we MUST wipe the local
-      // SQLite cache completely so they never see the previous agent's data.
+      // ─── CRITICAL: Agent Identity & Server Check ───────────────────────────
+      // If a different agent or server logs in on this device, we MUST wipe the local
+      // SQLite cache completely so they never see the previous agent/vendor's data.
       const storedAgentId = await getStoredAgentId();
+      const storedServer = await getStoredServer();
       const incomingAgentId = data.user.id;
-      const isSameAgent = storedAgentId === incomingAgentId;
+      const isSameAgent = storedAgentId === incomingAgentId && storedServer === selectedServer;
 
       if (storedAgentId && !isSameAgent) {
-        console.log(`Agent switch detected: ${storedAgentId} → ${incomingAgentId}. Wiping local cache.`);
+        console.log(`Agent/server switch detected: ${storedServer}:${storedAgentId} → ${selectedServer}:${incomingAgentId}. Wiping local cache.`);
         await clearPropertiesCache();
       }
 
@@ -71,11 +82,12 @@ export default function LoginScreen() {
 
       await saveProperties(properties, preserveStatus);
 
-      // Stamp this agent's ID so the next login can detect a switch
+      // Stamp this agent's ID and server so the next login can detect a switch
       await setStoredAgentId(incomingAgentId);
+      await setStoredServer(selectedServer);
 
       // Save auth details persistently in SQLite meta table
-      await setStoredAuth(data.user, data.token);
+      await setStoredAuth(data.user, data.token, selectedServer);
 
       // Route to WorkList
       useRouterInstance.replace('/');
@@ -118,6 +130,30 @@ export default function LoginScreen() {
           ) : null}
 
           {/* Form */}
+          <View style={styles.formGroup}>
+            <Text style={styles.label}>Account Server</Text>
+            <View style={styles.serverSwitchRow}>
+              <TouchableOpacity
+                style={[styles.serverOption, server === 'main' && styles.serverOptionActive]}
+                onPress={() => handleSelectServer('main')}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.serverOptionText, server === 'main' && styles.serverOptionTextActive]}>
+                  FieldWatt Main
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.serverOption, server === 'vendor2' && styles.serverOptionActive]}
+                onPress={() => handleSelectServer('vendor2')}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.serverOptionText, server === 'vendor2' && styles.serverOptionTextActive]}>
+                  Vendor 2
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
           <View style={styles.formGroup}>
             <Text style={styles.label}>Agent Username</Text>
             <View style={[
@@ -288,6 +324,34 @@ const styles = StyleSheet.create({
   },
   formGroup: {
     marginBottom: 18,
+  },
+  serverSwitchRow: {
+    flexDirection: 'row',
+    backgroundColor: '#f3f4f6',
+    borderRadius: 12,
+    padding: 4,
+    borderWidth: 1,
+    borderColor: '#e5e7eb',
+    gap: 4,
+  },
+  serverOption: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  serverOptionActive: {
+    backgroundColor: '#111827',
+  },
+  serverOptionText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#6b7280',
+  },
+  serverOptionTextActive: {
+    color: '#ffffff',
+    fontWeight: '700',
   },
   label: {
     fontSize: 11,

@@ -35,6 +35,7 @@ const haversineDistance = (lat1: number, lon1: number, lat2: number, lon2: numbe
 export default function WorkListScreen() {
   const token = useAuthStore(state => state.token);
   const user = useAuthStore(state => state.user);
+  const server = useAuthStore(state => state.server);
   const logout = useAuthStore(state => state.logout);
   const router = useRouter();
   const rootNavigationState = useRootNavigationState();
@@ -62,8 +63,8 @@ export default function WorkListScreen() {
         // Try restoring local session from SQLite
         const localAuth = await getStoredAuth();
         if (localAuth && localAuth.user && localAuth.token) {
-          console.log('Restoring persistent SQLite session for agent:', localAuth.user.name);
-          useAuthStore.getState().login(localAuth.user, localAuth.token);
+          console.log('Restoring persistent SQLite session for agent:', localAuth.user.name, 'server:', localAuth.server || 'main');
+          useAuthStore.getState().login(localAuth.user, localAuth.token, localAuth.server || 'main');
         }
       } catch (err) {
         console.error('Error during startup session restore:', err);
@@ -1440,6 +1441,12 @@ export default function WorkListScreen() {
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', borderBottomWidth: 1, borderBottomColor: '#e5e7eb', paddingBottom: 10 }}>
               <Text style={{ color: '#6b7280', fontSize: 13 }}>System Mode</Text>
               <Text style={{ color: '#111827', fontSize: 13 }}>Offline-First Sync</Text>
+            </View>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', borderBottomWidth: 1, borderBottomColor: '#e5e7eb', paddingBottom: 10 }}>
+              <Text style={{ color: '#6b7280', fontSize: 13 }}>Connected Server</Text>
+              <Text style={{ color: '#111827', fontSize: 13, fontWeight: '600' }}>
+                {server === 'vendor2' ? 'Vendor 2' : 'FieldWatt Main'}
+              </Text>
             </View>
             <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
               <Text style={{ color: '#6b7280', fontSize: 13 }}>Total Sync Entries</Text>
