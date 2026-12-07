@@ -114,7 +114,11 @@ router.get('/', authMiddleware, requireAgent, async (req, res, next) => {
           ar.name as area_name,
           latest_r.id as reading_id,
           latest_r.reading_value,
-          latest_r.status_code as reading_status,
+          CASE
+            WHEN asg.is_completed = 0 AND (latest_r.status_code IS NULL OR latest_r.status_code != 'reading_taken')
+            THEN NULL
+            ELSE latest_r.status_code
+          END as reading_status,
           latest_r.photo_url,
           latest_r.note,
           latest_r.submitted_at as reading_submitted_at
@@ -197,8 +201,9 @@ router.get('/nearest', authMiddleware, requireAgent, async (req, res, next) => {
         SELECT asg.id as assignment_id, p.id as property_id, p.serial_no, p.consumer_name, p.address, p.lat as property_lat, p.lng as property_lng
         FROM assignments asg
         INNER JOIN properties p ON p.id = asg.property_id
-        LEFT JOIN readings r ON r.assignment_id = asg.id
-        WHERE asg.agent_id = $1 AND asg.cycle_id = $2 AND r.id IS NULL
+        WHERE asg.agent_id = $1 AND asg.cycle_id = $2
+          AND asg.is_completed = 0
+          AND NOT EXISTS (SELECT 1 FROM readings r WHERE r.assignment_id = asg.id AND r.status_code = 'reading_taken')
         ORDER BY p.serial_no ASC
         LIMIT 1
       `, [agentId, cycleId]);
@@ -221,8 +226,9 @@ router.get('/nearest', authMiddleware, requireAgent, async (req, res, next) => {
         ) AS distance_sq
       FROM assignments asg
       INNER JOIN properties p ON p.id = asg.property_id
-      LEFT JOIN readings r ON r.assignment_id = asg.id
-      WHERE asg.agent_id = $1 AND asg.cycle_id = $2 AND r.id IS NULL
+      WHERE asg.agent_id = $1 AND asg.cycle_id = $2
+        AND asg.is_completed = 0
+        AND NOT EXISTS (SELECT 1 FROM readings r WHERE r.assignment_id = asg.id AND r.status_code = 'reading_taken')
         AND p.lat IS NOT NULL AND p.lng IS NOT NULL
       ORDER BY distance_sq ASC
       LIMIT 1

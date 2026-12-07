@@ -312,7 +312,7 @@ router.post('/bulk', authMiddleware, requireAdmin, async (req, res, next) => {
     });
 
     // 4. Batch upsert in chunks of 50
-    // ON CONFLICT: update agent_id but PRESERVE is_completed so completed readings aren't wiped
+    // ON CONFLICT: update agent_id and reopen non-reading properties (e.g. door_locked) while preserving reading_taken
     const chunks = chunkArray(existingPropIds, 50);
     let totalCount = 0;
 
@@ -325,7 +325,16 @@ router.post('/bulk', authMiddleware, requireAdmin, async (req, res, next) => {
             INSERT INTO assignments (id, property_id, agent_id, cycle_id, is_completed, created_at)
             VALUES ($1, $2, $3, $4, 0, datetime('now'))
             ON CONFLICT (property_id, cycle_id) 
-            DO UPDATE SET agent_id = EXCLUDED.agent_id
+            DO UPDATE SET 
+              agent_id = EXCLUDED.agent_id,
+              is_completed = CASE
+                WHEN EXISTS (
+                  SELECT 1 FROM readings r
+                  WHERE r.assignment_id = assignments.id AND r.status_code = 'reading_taken'
+                )
+                THEN 1
+                ELSE 0
+              END
             RETURNING id
           `,
           params: [require('crypto').randomUUID(), propId, agent_id, targetCycleId]

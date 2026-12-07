@@ -198,7 +198,7 @@ export const saveProperties = async (properties: any[], preserveStatus = false) 
            building_code = excluded.building_code,
            bp_no = excluded.bp_no,
            phone_number = excluded.phone_number,
-           reading_status = COALESCE(excluded.reading_status, properties.reading_status)`,
+           reading_status = excluded.reading_status`,
         [
           prop.property_id,
           prop.assignment_id,
@@ -270,7 +270,7 @@ export const saveProperties = async (properties: any[], preserveStatus = false) 
                building_code = excluded.building_code,
                bp_no = excluded.bp_no,
                phone_number = excluded.phone_number,
-               reading_status = COALESCE(excluded.reading_status, properties.reading_status)`,
+               reading_status = excluded.reading_status`,
             [
               prop.property_id,
               prop.assignment_id,
