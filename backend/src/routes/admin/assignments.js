@@ -84,6 +84,51 @@ const chunkArray = (array, size = 50) => {
   return chunks;
 };
 
+/**
+ * Assign/reassign propertyIds to agentId in targetCycleId.
+ * Reopens non-reading properties (e.g. door_locked -> is_completed = 0) while preserving reading_taken (1).
+ */
+const assignPropertiesInChunks = async (propertyIds, agentId, targetCycleId) => {
+  const chunks = chunkArray(propertyIds, 50);
+  let totalCount = 0;
+
+  for (const chunk of chunks) {
+    const placeholders = chunk.map((_, idx) => `$${idx + 2}`).join(', ');
+    const doneRes = await db.query(
+      `SELECT DISTINCT a.property_id
+       FROM assignments a
+       INNER JOIN readings r ON r.assignment_id = a.id
+       WHERE a.cycle_id = $1 AND a.property_id IN (${placeholders}) AND r.status_code = 'reading_taken'`,
+      [targetCycleId, ...chunk]
+    );
+    const donePropIds = new Set(doneRes.rows.map(r => r.property_id));
+
+    const chunkStatements = chunk.map(propId => ({
+      sql: `
+        INSERT INTO assignments (id, property_id, agent_id, cycle_id, assigned_at, is_completed, created_at)
+        VALUES ($1, $2, $3, $4, datetime('now'), $5, datetime('now'))
+        ON CONFLICT (property_id, cycle_id)
+        DO UPDATE SET
+          agent_id = EXCLUDED.agent_id,
+          assigned_at = datetime('now'),
+          is_completed = EXCLUDED.is_completed
+        RETURNING id
+      `,
+      params: [require('crypto').randomUUID(), propId, agentId, targetCycleId, donePropIds.has(propId) ? 1 : 0]
+    }));
+
+    chunkStatements.push({
+      sql: `UPDATE properties SET is_assigned = 1, assigned_agent_id = $1 WHERE id IN (${placeholders})`,
+      params: [agentId, ...chunk]
+    });
+
+    const batchRes = await db.batch(chunkStatements);
+    totalCount += batchRes.slice(0, chunk.length).reduce((sum, r) => sum + r.rowCount, 0);
+  }
+
+  return totalCount;
+};
+
 const assignAreaSchema = z.object({
   area_id: z.string().uuid(),
   agent_id: z.string().uuid(),
@@ -142,39 +187,7 @@ router.post('/area', authMiddleware, requireAdmin, async (req, res, next) => {
     }
 
     // 4. Batch insert/upsert and update properties in chunks of 50
-    const chunks = chunkArray(propertyIds, 50);
-    let totalCount = 0;
-
-    for (const chunk of chunks) {
-      const chunkStatements = [];
-
-      chunk.forEach(propId => {
-        chunkStatements.push({
-          sql: `
-            INSERT INTO assignments (id, property_id, agent_id, cycle_id, is_completed, created_at)
-            VALUES ($1, $2, $3, $4, 0, datetime('now'))
-            ON CONFLICT (property_id, cycle_id) 
-            DO UPDATE SET agent_id = EXCLUDED.agent_id, is_completed = 0
-            RETURNING id
-          `,
-          params: [require('crypto').randomUUID(), propId, agent_id, targetCycleId]
-        });
-      });
-
-      const placeholders = chunk.map((_, idx) => `$${idx + 2}`).join(', ');
-      chunkStatements.push({
-        sql: `
-          UPDATE properties 
-          SET is_assigned = 1, assigned_agent_id = $1 
-          WHERE id IN (${placeholders})
-        `,
-        params: [agent_id, ...chunk]
-      });
-
-      const batchRes = await db.batch(chunkStatements);
-      const insertResults = batchRes.slice(0, chunk.length);
-      totalCount += insertResults.reduce((sum, r) => sum + r.rowCount, 0);
-    }
+    const totalCount = await assignPropertiesInChunks(propertyIds, agent_id, targetCycleId);
 
     cache.invalidateAll();
     res.json({ 
@@ -227,40 +240,9 @@ router.post('/range', authMiddleware, requireAdmin, async (req, res, next) => {
     }
 
     // 4. Batch insert/upsert and update properties in chunks of 50
-    const chunks = chunkArray(propertyIds, 50);
-    let totalCount = 0;
+    const totalCount = await assignPropertiesInChunks(propertyIds, agent_id, targetCycleId);
 
-    for (const chunk of chunks) {
-      const chunkStatements = [];
-
-      chunk.forEach(propId => {
-        chunkStatements.push({
-          sql: `
-            INSERT INTO assignments (id, property_id, agent_id, cycle_id, is_completed, created_at)
-            VALUES ($1, $2, $3, $4, 0, datetime('now'))
-            ON CONFLICT (property_id, cycle_id) 
-            DO UPDATE SET agent_id = EXCLUDED.agent_id, is_completed = 0
-            RETURNING id
-          `,
-          params: [require('crypto').randomUUID(), propId, agent_id, targetCycleId]
-        });
-      });
-
-      const placeholders = chunk.map((_, idx) => `$${idx + 2}`).join(', ');
-      chunkStatements.push({
-        sql: `
-          UPDATE properties 
-          SET is_assigned = 1, assigned_agent_id = $1 
-          WHERE id IN (${placeholders})
-        `,
-        params: [agent_id, ...chunk]
-      });
-
-      const batchRes = await db.batch(chunkStatements);
-      const insertResults = batchRes.slice(0, chunk.length);
-      totalCount += insertResults.reduce((sum, r) => sum + r.rowCount, 0);
-    }
-
+    cache.invalidateAll();
     res.json({
       message: `Assigned properties within serial range ${start_serial}-${end_serial} successfully.`,
       count: totalCount
@@ -311,46 +293,8 @@ router.post('/bulk', authMiddleware, requireAdmin, async (req, res, next) => {
       return propImportRes.rows[0]?.billing_month;
     });
 
-    // 4. Batch upsert in chunks of 50
-    // ON CONFLICT: update agent_id and reopen non-reading properties (e.g. door_locked) while preserving reading_taken
-    const chunks = chunkArray(existingPropIds, 50);
-    let totalCount = 0;
-
-    for (const chunk of chunks) {
-      const chunkStatements = [];
-
-      chunk.forEach(propId => {
-        chunkStatements.push({
-          sql: `
-            INSERT INTO assignments (id, property_id, agent_id, cycle_id, is_completed, created_at)
-            VALUES ($1, $2, $3, $4, 0, datetime('now'))
-            ON CONFLICT (property_id, cycle_id) 
-            DO UPDATE SET 
-              agent_id = EXCLUDED.agent_id,
-              is_completed = CASE
-                WHEN EXISTS (
-                  SELECT 1 FROM readings r
-                  WHERE r.assignment_id = assignments.id AND r.status_code = 'reading_taken'
-                )
-                THEN 1
-                ELSE 0
-              END
-            RETURNING id
-          `,
-          params: [require('crypto').randomUUID(), propId, agent_id, targetCycleId]
-        });
-      });
-
-      const placeholders = chunk.map((_, idx) => `$${idx + 2}`).join(', ');
-      chunkStatements.push({
-        sql: `UPDATE properties SET is_assigned = 1, assigned_agent_id = $1 WHERE id IN (${placeholders})`,
-        params: [agent_id, ...chunk]
-      });
-
-      const batchRes = await db.batch(chunkStatements);
-      const insertResults = batchRes.slice(0, chunk.length);
-      totalCount += insertResults.reduce((sum, r) => sum + r.rowCount, 0);
-    }
+    // 4. Batch upsert in chunks of 50 (reopens door_locked/non-reading while preserving reading_taken)
+    const totalCount = await assignPropertiesInChunks(existingPropIds, agent_id, targetCycleId);
 
     cache.invalidateAll(); // bust cache so agent name shows immediately in search-properties
     res.json({

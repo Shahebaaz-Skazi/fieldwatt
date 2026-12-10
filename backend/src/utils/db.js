@@ -168,8 +168,11 @@ async function batch(statements) {
     );
   }
 
+  const axios = require('axios');
+  const https = require('https');
+  const httpsAgent = new https.Agent({ family: 4, keepAlive: true });
   const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database/${databaseId}/query`;
-  const body = {
+  const payload = {
     batch: statements.map(s => {
       const translated = translateParams(s.sql, s.params ?? []);
       return {
@@ -179,16 +182,30 @@ async function batch(statements) {
     }),
   };
 
-  const response = await fetch(endpoint, {
-    method:  'POST',
-    headers: { 'Authorization': 'Bearer ' + apiToken, 'Content-Type': 'application/json' },
-    body:    JSON.stringify(body),
-  });
+  let json;
+  let attempts = 0;
+  while (attempts < 3) {
+    attempts++;
+    try {
+      const res = await axios.post(endpoint, payload, {
+        headers: { 'Authorization': 'Bearer ' + apiToken, 'Content-Type': 'application/json' },
+        httpsAgent,
+        timeout: 55000,
+      });
+      json = res.data;
+      break;
+    } catch (err) {
+      if (err.response && err.response.data) {
+        json = err.response.data;
+        break;
+      }
+      if (attempts >= 3) throw err;
+      await new Promise(r => setTimeout(r, 500 * attempts));
+    }
+  }
 
-  const json = await response.json();
-
-  if (!response.ok || !json.success) {
-    const errors = (json.errors || []).map(e => e.message).join(', ') || response.statusText;
+  if (!json || !json.success) {
+    const errors = (json?.errors || []).map(e => e.message).join(', ') || 'Unknown D1 error';
     console.error('[D1] batch failed — endpoint:', endpoint);
     console.error('[D1] response body:', JSON.stringify(json));
     throw new Error('D1 batch failed: ' + errors);

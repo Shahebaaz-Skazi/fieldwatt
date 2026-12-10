@@ -124,7 +124,11 @@ router.get('/imports/:importId/areas/:areaId/seats', authMiddleware, requireAdmi
       FROM properties p
       LEFT JOIN assignments asg ON asg.property_id = p.id AND asg.cycle_id = (SELECT id FROM cyc)
       LEFT JOIN agents ag ON ag.id = asg.agent_id
-      LEFT JOIN readings r ON r.assignment_id = asg.id
+      LEFT JOIN (
+        SELECT id, assignment_id, status_code, reading_value, photo_url, submitted_at, gps_lat, gps_lng,
+               ROW_NUMBER() OVER(PARTITION BY assignment_id ORDER BY CASE WHEN status_code = 'reading_taken' THEN 0 ELSE 1 END, submitted_at DESC) as rn
+        FROM readings
+      ) r ON r.assignment_id = asg.id AND r.rn = 1
       WHERE p.import_id = $1 AND p.area_id = $2
       ORDER BY p.serial_no ASC
       LIMIT 5000

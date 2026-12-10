@@ -17,7 +17,11 @@ export const getDb = () => {
 
 // Cache today's assignments locally
 export const saveProperties = async (properties: any[]) => {
-  if (!properties || properties.length === 0) return;
+  if (!properties) return;
+  if (properties.length === 0) {
+    localStorage.setItem('fieldwatt_properties', JSON.stringify([]));
+    return;
+  }
 
   const merged = properties.map((p: any) => ({
     ...p,
@@ -122,7 +126,7 @@ export const reconcileQueueWithServer = async (serverAssignments: any[]) => {
   const completedAssignmentIds = new Set(
     serverAssignments.filter((a: any) => a.reading_status).map((a: any) => a.assignment_id)
   );
-  const filtered = queue.filter((item: any) => !completedAssignmentIds.has(item.assignment_id));
+  const filtered = queue.filter((item: any) => item.is_synced !== 1 && !completedAssignmentIds.has(item.assignment_id));
   localStorage.setItem('fieldwatt_readings_queue', JSON.stringify(filtered));
 };
 

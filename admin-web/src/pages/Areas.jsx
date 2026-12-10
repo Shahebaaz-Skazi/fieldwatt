@@ -385,13 +385,19 @@ const Areas = () => {
     setSuccess('');
 
     try {
-      const response = await api.post('/admin/assignments/bulk', {
-        agent_id: targetAgentId,
-        property_ids: assignedColumnIds,
-        cycle_id: activeCycleId
-      });
+      const BATCH_SIZE = 200;
+      let totalAssigned = 0;
+      for (let i = 0; i < assignedColumnIds.length; i += BATCH_SIZE) {
+        const batch = assignedColumnIds.slice(i, i + BATCH_SIZE);
+        const response = await api.post('/admin/assignments/bulk', {
+          agent_id: targetAgentId,
+          property_ids: batch,
+          ...(activeCycleId ? { cycle_id: activeCycleId } : {})
+        });
+        totalAssigned += (response.count || batch.length);
+      }
 
-      setSuccess(`Successfully assigned ${response.count || assignedColumnIds.length} properties.`);
+      setSuccess(`Successfully assigned ${totalAssigned} properties.`);
       setAssignedColumnIds([]);
       // Reload seats
       fetchSeatsAndDetails(selectedImportId, selectedArea.id);

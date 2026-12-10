@@ -249,15 +249,16 @@ const Assignment = () => {
       setMessage({ text: '', type: '' });
       
       const allIds = Array.from(selectedPropIds);
-      const BATCH_SIZE = 500;
+      const BATCH_SIZE = 200;
       let totalAssigned = 0;
 
       for (let i = 0; i < allIds.length; i += BATCH_SIZE) {
         const batch = allIds.slice(i, i + BATCH_SIZE);
+        setMessage({ text: `Assigning ${Math.min(i + batch.length, allIds.length)} / ${allIds.length} properties...`, type: '' });
         const res = await api.post('/admin/assignments/bulk', {
           property_ids: batch,
           agent_id: selectedAgentId,
-          cycle_id: resolvedCycleId
+          ...(resolvedCycleId ? { cycle_id: resolvedCycleId } : {})
         });
         totalAssigned += (res.count || batch.length);
       }
@@ -306,15 +307,16 @@ const Assignment = () => {
 
       setMessage({ text: `Assigning ${allIds.length} properties...`, type: '' });
       
-      const BATCH_SIZE = 500;
+      const BATCH_SIZE = 200;
       let totalAssigned = 0;
 
       for (let i = 0; i < allIds.length; i += BATCH_SIZE) {
         const batch = allIds.slice(i, i + BATCH_SIZE);
+        setMessage({ text: `Assigning ${Math.min(i + batch.length, allIds.length)} / ${allIds.length} properties...`, type: '' });
         const res = await api.post('/admin/assignments/bulk', {
           property_ids: batch,
           agent_id: selectedAgentId,
-          cycle_id: resolvedCycleId
+          ...(resolvedCycleId ? { cycle_id: resolvedCycleId } : {})
         });
         totalAssigned += (res.count || batch.length);
       }
@@ -360,9 +362,18 @@ const Assignment = () => {
 
     const match = labelMap[code];
     if (match) {
-      return <span className="badge" style={{ backgroundColor: match.bg, color: '#fff' }}>
-        {match.text}
-      </span>;
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
+          <span className="badge" style={{ backgroundColor: match.bg, color: '#fff' }}>
+            {match.text}
+          </span>
+          {prop.agent_name && (
+            <span style={{ fontSize: '11px', color: 'var(--muted)' }}>
+              Assigned: <strong style={{ color: 'var(--text)' }}>{prop.agent_name}</strong>
+            </span>
+          )}
+        </div>
+      );
     }
 
     return <span className="badge" style={{ backgroundColor: '#3b82f6', color: '#fff' }}>

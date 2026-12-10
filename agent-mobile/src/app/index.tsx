@@ -88,16 +88,19 @@ export default function WorkListScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      // Reload properties from SQLite every time this screen comes into focus
-      // This picks up reading_status updates made from the property screen
+      // Reload properties from SQLite every time this screen comes into focus,
+      // and silently refresh from server (throttled) so newly reassigned door-locked work appears automatically.
       const reload = async () => {
         const cached = await getCachedProperties();
         if (cached && cached.length > 0) {
           setProperties(cached);
         }
+        if (token) {
+          triggerSilentRefresh();
+        }
       };
       reload();
-    }, [])
+    }, [token])
   );
   
   // Navigation states
@@ -661,8 +664,8 @@ export default function WorkListScreen() {
     };
   }, [token]);
 
-  // Fires at most once per app session — prevents repeated re-renders on navigation
-  const hasRefreshedThisSession = useRef(false);
+  // Throttle background refreshes on screen focus (every 30s) so newly reassigned work arrives automatically
+  const lastRefreshAtRef = useRef<number>(0);
 
   const loadCachedData = async () => {
     try {
@@ -670,7 +673,7 @@ export default function WorkListScreen() {
       console.log(`loadCachedData: Loaded ${cached.length} properties from SQLite.`);
       setProperties(cached);
       applyFilters(cached, search, activeTab, selectedArea, selectedSociety);
-      triggerSilentRefresh();
+      triggerSilentRefresh(true);
     } catch (e) {
       console.error('Error loading SQLite properties cache:', e);
     } finally {
@@ -678,9 +681,10 @@ export default function WorkListScreen() {
     }
   };
 
-  const triggerSilentRefresh = async () => {
-    if (hasRefreshedThisSession.current) return; // only once per session
-    hasRefreshedThisSession.current = true;
+  const triggerSilentRefresh = async (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastRefreshAtRef.current < 30000) return;
+    lastRefreshAtRef.current = now;
     try {
       const freshAssignments = await api.get(`/agent/assignments?_t=${Date.now()}`);
       console.log(`triggerSilentRefresh: Fetched ${freshAssignments.length} fresh assignments from API.`);
@@ -698,6 +702,7 @@ export default function WorkListScreen() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
+    lastRefreshAtRef.current = Date.now();
     try {
       const freshAssignments = await api.get(`/agent/assignments?_t=${Date.now()}`);
       await saveProperties(freshAssignments, true);

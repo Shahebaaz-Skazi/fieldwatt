@@ -173,10 +173,17 @@ export const saveProperties = async (properties: any[], preserveStatus = false) 
       console.log('Server returned 0 assignments — local properties cache wiped.');
       return;
     }
-    // Wipe all existing property rows before inserting fresh ones when not preserving status
-    // This ensures old UUID rows from previous imports don't linger
+    // Prune stale assignments removed/reassigned away from this agent while avoiding full-wipe flicker
     if (!preserveStatus) {
       await database.runAsync('DELETE FROM properties');
+    } else {
+      const existingRows: any[] = await database.getAllAsync('SELECT id FROM properties');
+      const incomingIds = new Set(properties.map(p => p.property_id));
+      for (const row of existingRows) {
+        if (!incomingIds.has(row.id)) {
+          await database.runAsync('DELETE FROM properties WHERE id = ?', [row.id]);
+        }
+      }
     }
     for (const prop of properties) {
       await database.runAsync(
@@ -311,6 +318,7 @@ export const getCachedProperties = async () => {
     LEFT JOIN (
       SELECT id, assignment_id, reading_value, status_code, photo_url, note, is_synced, MAX(submitted_at) as submitted_at
       FROM readings_queue
+      WHERE is_synced = 0
       GROUP BY assignment_id
     ) r ON p.assignment_id = r.assignment_id
     ORDER BY CAST(p.serial_no AS INTEGER) ASC
@@ -392,11 +400,12 @@ export const updateQueuedReadingPhoto = async (idempotencyKey: string, photoUrl:
   );
 };
 
-// Reconcile local queue with server assignments: delete any queued reading that server already recorded
+// Reconcile local queue with server assignments: drop already-synced rows and server-completed items
 export const reconcileQueueWithServer = async (serverAssignments: any[]) => {
   if (!serverAssignments || serverAssignments.length === 0) return;
   try {
     const database = getDb();
+    await database.runAsync('DELETE FROM readings_queue WHERE is_synced = 1');
     const completedAssignments = serverAssignments.filter(a => a.reading_status);
     for (const a of completedAssignments) {
       await database.runAsync(
