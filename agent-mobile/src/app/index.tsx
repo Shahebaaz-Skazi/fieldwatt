@@ -1,11 +1,11 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
-import { StyleSheet, Text, View, FlatList, TextInput, TouchableOpacity, RefreshControl, SafeAreaView, ActivityIndicator, Dimensions, ScrollView, Alert } from 'react-native';
+import { StyleSheet, Text, View, FlatList, TextInput, TouchableOpacity, RefreshControl, SafeAreaView, ActivityIndicator, Dimensions, ScrollView, Alert, AppState } from 'react-native';
 import { useRouter, Redirect, useRootNavigationState, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import useAuthStore from '../store/authStore';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { initDb, getCachedProperties, saveProperties, getStoredVersion, setStoredVersion, clearPropertiesCache, getDb, clearCachedPropertiesForSociety, clearReadingsQueue, getStoredAuth, clearStoredAuth } from '../db/sqlite';
-import { syncOfflineReadings } from '../services/syncService';
+import { syncOfflineReadings, syncAndRefreshAssignments, subscribeToAssignmentsRefresh } from '../services/syncService';
 import api from '../utils/api';
 import SyncIndicator from '../components/SyncIndicator';
 import * as Location from 'expo-location';
@@ -88,19 +88,15 @@ export default function WorkListScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      // Reload properties from SQLite every time this screen comes into focus,
-      // and silently refresh from server (throttled) so newly reassigned door-locked work appears automatically.
+      // Reload properties from local SQLite only — never race an in-flight reading submission with a server GET on back-navigation
       const reload = async () => {
         const cached = await getCachedProperties();
         if (cached && cached.length > 0) {
           setProperties(cached);
         }
-        if (token) {
-          triggerSilentRefresh();
-        }
       };
       reload();
-    }, [token])
+    }, [])
   );
   
   // Navigation states
@@ -635,9 +631,21 @@ export default function WorkListScreen() {
     }
   }, [token]);
 
-  // Background auto-sync (push readings) & auto-pull (refresh assignments)
+  // Background auto-sync (push readings) & foreground resume pull (safe serialized push-then-pull)
   useEffect(() => {
     if (!token) return;
+
+    const unsubscribe = subscribeToAssignmentsRefresh((updated) => {
+      setProperties(updated);
+    });
+
+    let prevAppState = AppState.currentState;
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (prevAppState !== 'active' && nextState === 'active') {
+        triggerSilentRefresh(false);
+      }
+      prevAppState = nextState;
+    });
 
     // 1. Auto-push: upload any unsynced offline readings (runs every 10 seconds)
     const pushInterval = setInterval(async () => {
@@ -646,13 +654,11 @@ export default function WorkListScreen() {
         if (syncRes.success && syncRes.count > 0) {
           console.log(`Auto-sync (push): Synced ${syncRes.count} pending readings.`);
           try {
-            const fresh = await api.get(`/agent/assignments?_t=${Date.now()}`);
-            if (fresh && Array.isArray(fresh)) {
-              await saveProperties(fresh, true);
-            }
-          } catch (_) {}
-          const cached = await getCachedProperties();
-          setProperties(cached);
+            await syncAndRefreshAssignments();
+          } catch (_) {
+            const cached = await getCachedProperties();
+            setProperties(cached);
+          }
         }
       } catch (err) {
         console.warn('Auto-push background task error:', err);
@@ -661,10 +667,12 @@ export default function WorkListScreen() {
 
     return () => {
       clearInterval(pushInterval);
+      appStateSub.remove();
+      unsubscribe();
     };
   }, [token]);
 
-  // Throttle background refreshes on screen focus (every 30s) so newly reassigned work arrives automatically
+  // Throttle background refreshes on app resume (every 60s) so newly reassigned work arrives cleanly
   const lastRefreshAtRef = useRef<number>(0);
 
   const loadCachedData = async () => {
@@ -683,16 +691,10 @@ export default function WorkListScreen() {
 
   const triggerSilentRefresh = async (force = false) => {
     const now = Date.now();
-    if (!force && now - lastRefreshAtRef.current < 30000) return;
+    if (!force && now - lastRefreshAtRef.current < 60000) return;
     lastRefreshAtRef.current = now;
     try {
-      const freshAssignments = await api.get(`/agent/assignments?_t=${Date.now()}`);
-      console.log(`triggerSilentRefresh: Fetched ${freshAssignments.length} fresh assignments from API.`);
-      if (freshAssignments.length > 0) {
-        console.log('triggerSilentRefresh: raw first API assignment:', JSON.stringify(freshAssignments[0]));
-      }
-      await saveProperties(freshAssignments, true);
-      const cached = await getCachedProperties();
+      const { properties: cached } = await syncAndRefreshAssignments();
       setProperties(cached);
       applyFilters(cached, search, activeTab, selectedArea, selectedSociety);
     } catch (err) {
@@ -704,9 +706,7 @@ export default function WorkListScreen() {
     setRefreshing(true);
     lastRefreshAtRef.current = Date.now();
     try {
-      const freshAssignments = await api.get(`/agent/assignments?_t=${Date.now()}`);
-      await saveProperties(freshAssignments, true);
-      const cached = await getCachedProperties();
+      const { properties: cached } = await syncAndRefreshAssignments();
       setProperties(cached);
       applyFilters(cached, search, activeTab, selectedArea, selectedSociety);
       // Fetch GPS again to refresh distances

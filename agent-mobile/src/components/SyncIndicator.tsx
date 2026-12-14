@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { View, Text, TouchableOpacity, ActivityIndicator } from 'react-native';
-import { getUnsyncedReadings, saveProperties } from '../db/sqlite';
-import { syncOfflineReadings } from '../services/syncService';
-import api from '../utils/api';
+import { getUnsyncedReadings } from '../db/sqlite';
+import { syncAndRefreshAssignments } from '../services/syncService';
 
 export default function SyncIndicator() {
   const [pendingCount, setPendingCount] = useState(0);
@@ -27,14 +26,7 @@ export default function SyncIndicator() {
     if (syncing) return;
     setSyncing(true);
     try {
-      await syncOfflineReadings();
-      // Reconcile with latest server assignments to clear confirmed items
-      try {
-        const fresh = await api.get(`/agent/assignments?_t=${Date.now()}`);
-        if (fresh && Array.isArray(fresh)) {
-          await saveProperties(fresh, true);
-        }
-      } catch (_) {}
+      await syncAndRefreshAssignments();
       await checkPending();
     } catch (e) {
       console.error(e);

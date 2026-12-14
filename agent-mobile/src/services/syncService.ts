@@ -1,9 +1,16 @@
-import { getUnsyncedReadings, markReadingsAsSynced, updateQueuedReadingPhoto } from '../db/sqlite';
+import { getCachedProperties, getUnsyncedReadings, markReadingsAsSynced, saveProperties, updateQueuedReadingPhoto } from '../db/sqlite';
 import api from '../utils/api';
 import * as FileSystem from 'expo-file-system/legacy';
 import { Platform } from 'react-native';
 
-let isSyncing = false;
+let activeSyncPromise: Promise<{ success: boolean; count: number; error?: string }> | null = null;
+let activeRefreshPromise: Promise<{ syncedCount: number; properties: any[] }> | null = null;
+const refreshListeners = new Set<(properties: any[]) => void>();
+
+export const subscribeToAssignmentsRefresh = (cb: (properties: any[]) => void): (() => void) => {
+  refreshListeners.add(cb);
+  return () => refreshListeners.delete(cb);
+};
 
 // Upload local photo to Cloudflare R2 via presigned URL before syncing the reading
 const uploadLocalPhoto = async (uri: string): Promise<string> => {
@@ -49,16 +56,16 @@ const uploadLocalPhoto = async (uri: string): Promise<string> => {
 };
 
 export const syncOfflineReadings = async (): Promise<{ success: boolean; count: number; error?: string }> => {
-  if (isSyncing) {
-    return { success: true, count: 0 };
+  if (activeSyncPromise) {
+    return activeSyncPromise;
   }
-  isSyncing = true;
-  try {
-    const readings = (await getUnsyncedReadings()) as any[];
-    if (readings.length === 0) {
-      isSyncing = false;
-      return { success: true, count: 0 };
-    }
+
+  activeSyncPromise = (async () => {
+    try {
+      const readings = (await getUnsyncedReadings()) as any[];
+      if (readings.length === 0) {
+        return { success: true, count: 0 };
+      }
 
     const BATCH_SIZE = 50;
     let syncedCount = 0;
@@ -97,7 +104,6 @@ export const syncOfflineReadings = async (): Promise<{ success: boolean; count: 
               errStr.includes('status 429')
             ) {
               console.warn('Network issue uploading photo — keeping reading in queue for retry:', uploadErr);
-              isSyncing = false;
               return { success: false, count: syncedCount, error: `Photo upload network error: ${uploadErr.message}` };
             }
 
@@ -151,7 +157,6 @@ export const syncOfflineReadings = async (): Promise<{ success: boolean; count: 
         }
       } catch (err: any) {
         console.error('Batch sync failure:', err.message);
-        isSyncing = false;
         return { success: false, count: syncedCount, error: err.message };
       }
     }
@@ -160,7 +165,39 @@ export const syncOfflineReadings = async (): Promise<{ success: boolean; count: 
   } catch (error: any) {
     console.error('Sync pipeline crash:', error);
     return { success: false, count: 0, error: error.message };
+  }
+  })();
+
+  try {
+    return await activeSyncPromise;
   } finally {
-    isSyncing = false;
+    activeSyncPromise = null;
+  }
+};
+
+// Always push local queued readings BEFORE pulling server state so a stale snapshot never reverts completed work
+export const syncAndRefreshAssignments = async (): Promise<{ syncedCount: number; properties: any[] }> => {
+  if (activeRefreshPromise) {
+    return activeRefreshPromise;
+  }
+
+  activeRefreshPromise = (async () => {
+    const syncRes = await syncOfflineReadings();
+    const fetchStartedAt = Date.now();
+    const fresh = await api.get(`/agent/assignments?_t=${Date.now()}`);
+    if (Array.isArray(fresh)) {
+      await saveProperties(fresh, true, fetchStartedAt);
+    }
+    const properties = (await getCachedProperties()) as any[];
+    refreshListeners.forEach(cb => {
+      try { cb(properties); } catch (_) {}
+    });
+    return { syncedCount: syncRes.count, properties };
+  })();
+
+  try {
+    return await activeRefreshPromise;
+  } finally {
+    activeRefreshPromise = null;
   }
 };

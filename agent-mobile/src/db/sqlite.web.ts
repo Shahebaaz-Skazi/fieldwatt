@@ -15,18 +15,48 @@ export const getDb = () => {
   return {} as any;
 };
 
+const recentLocalSubmits = new Map<string, { status: string; at: number }>();
+
+const recordLocalSubmit = (assignmentId: string, status: string) => {
+  recentLocalSubmits.set(assignmentId, { status, at: Date.now() });
+};
+
 // Cache today's assignments locally
-export const saveProperties = async (properties: any[]) => {
+export const saveProperties = async (
+  properties: any[],
+  _preserveStatus = false,
+  fetchStartedAt = Date.now()
+) => {
   if (!properties) return;
   if (properties.length === 0) {
     localStorage.setItem('fieldwatt_properties', JSON.stringify([]));
     return;
   }
 
-  const merged = properties.map((p: any) => ({
-    ...p,
-    reading_status: p.reading_status || null
-  }));
+  const queue = JSON.parse(localStorage.getItem('fieldwatt_readings_queue') || '[]');
+  const queuedMap = new Map<string, string>();
+  for (const q of queue) {
+    if (q.assignment_id && q.status_code) queuedMap.set(q.assignment_id, q.status_code);
+  }
+
+  const merged = properties.map((p: any) => {
+    let status = p.reading_status || null;
+    if (!status) {
+      const queuedStatus = queuedMap.get(p.assignment_id);
+      if (queuedStatus) {
+        status = queuedStatus;
+      } else {
+        const recent = recentLocalSubmits.get(p.assignment_id);
+        if (recent && recent.at >= fetchStartedAt - 10000) {
+          status = recent.status;
+        }
+      }
+    }
+    return {
+      ...p,
+      reading_status: status
+    };
+  });
 
   localStorage.setItem('fieldwatt_properties', JSON.stringify(merged));
   await reconcileQueueWithServer(properties);
@@ -69,6 +99,7 @@ export const getCachedProperties = async () => {
 };
 
 export const updatePropertyStatus = async (assignmentId: string, status: string): Promise<void> => {
+  recordLocalSubmit(assignmentId, status);
   const raw = localStorage.getItem('fieldwatt_properties');
   if (!raw) return;
   const props = JSON.parse(raw);
@@ -91,6 +122,7 @@ export const queueReading = async (reading: {
   gps_accuracy?: number | null;
   submitted_at: string;
 }) => {
+  recordLocalSubmit(reading.assignment_id, reading.status_code);
   const queue = JSON.parse(localStorage.getItem('fieldwatt_readings_queue') || '[]');
   // Filter old entry if exists to emulate replace
   const filtered = queue.filter((item: any) => item.assignment_id !== reading.assignment_id);
