@@ -24,7 +24,7 @@
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.fieldeatt.agent",
-      "versionCode": 2
+      "versionCode": 3
     },
     "web": {
       "output": "single",
@@ -71,7 +71,7 @@
       }
     },
     "owner": "shahebaaz",
-    "runtimeVersion": "1.1.0",
+    "runtimeVersion": "1.2.0",
     "updates": {
       "enabled": true,
       "checkAutomatically": "ON_LOAD",

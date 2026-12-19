@@ -1,119 +1,142 @@
 package expo.modules.fieldwattshutter
 
 import android.app.Activity
-import android.content.Context
-import android.content.pm.ApplicationInfo
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.widget.EditText
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.lang.ref.WeakReference
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 object FieldWattShutterBridge {
-  private const val TAG = "FieldWattShutter"
+  private const val TAG = "FIELDWATT_SHUTTER_TRACE"
 
-  @Volatile
-  var enabled: Boolean = false
-    private set
-
+  private val state = FieldWattShutterState()
   private val activeModuleRef = AtomicReference<WeakReference<FieldWattShutterModule>?>(null)
-  private val pressedShutterKeys = ConcurrentHashMap.newKeySet<Int>()
 
-  private fun isDebuggable(context: Context?): Boolean {
-    return ((context?.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+  private fun currentModuleOrNull(): FieldWattShutterModule? {
+    return activeModuleRef.get()?.get()
   }
 
-  private fun isSupportedShutterKey(keyCode: Int): Boolean {
-    return when (keyCode) {
-      KeyEvent.KEYCODE_VOLUME_UP,
-      KeyEvent.KEYCODE_VOLUME_DOWN,
-      KeyEvent.KEYCODE_CAMERA,
-      KeyEvent.KEYCODE_ENTER,
-      KeyEvent.KEYCODE_NUMPAD_ENTER -> true
-      else -> false
-    }
-  }
-
-  fun registerModule(module: FieldWattShutterModule) {
+  fun onModuleCreated(module: FieldWattShutterModule, activity: Activity?) {
     activeModuleRef.set(WeakReference(module))
+    val foreground = activity != null && !activity.isFinishing && !activity.isDestroyed
+    val focus = activity?.hasWindowFocus() ?: false
+    state.onModuleCreated(foreground, focus)
+    val snap = state.getSnapshot()
+    Log.i(
+      TAG,
+      "native_module_created fg=${snap.isActivityForeground} focus=${snap.hasWindowFocus} req=${snap.jsRequested} session=${snap.activeSessionId}"
+    )
   }
 
-  fun setShutterEnabled(module: FieldWattShutterModule, isEnabled: Boolean, context: Context?) {
-    if (isEnabled) {
-      activeModuleRef.set(WeakReference(module))
-    }
-    enabled = isEnabled
-    if (isDebuggable(context)) {
-      Log.d(TAG, "setShutterEnabled=$isEnabled")
-    }
+  fun activateSession(
+    module: FieldWattShutterModule,
+    sessionId: String,
+    activity: Activity?
+  ): Boolean {
+    activeModuleRef.set(WeakReference(module))
+    val foreground = activity != null && !activity.isFinishing && !activity.isDestroyed
+    val focus = activity?.hasWindowFocus() ?: false
+    val snap = state.activateSession(sessionId, true, foreground, focus)
+    val effective = snap.isEffectivelyEnabled(true)
+    Log.i(
+      TAG,
+      "native_activate session=$sessionId req=${snap.jsRequested} fg=${snap.isActivityForeground} focus=${snap.hasWindowFocus} eff=$effective"
+    )
+    return effective
   }
 
-  fun resetState(context: Context? = null) {
-    val wasEnabled = enabled
-    enabled = false
-    pressedShutterKeys.clear()
-    if (wasEnabled && isDebuggable(context)) {
-      Log.d(TAG, "resetState -> shutter disabled")
-    }
+  fun deactivateSession(sessionId: String) {
+    val deactivated = state.deactivateSession(sessionId)
+    val snap = state.getSnapshot()
+    Log.i(
+      TAG,
+      "native_deactivate session=$sessionId applied=$deactivated activeSession=${snap.activeSessionId} req=${snap.jsRequested} eff=${snap.isEffectivelyEnabled(currentModuleOrNull() != null)}"
+    )
   }
 
-  fun clearModule(module: FieldWattShutterModule) {
+  fun onActivityForeground(activity: Activity?) {
+    val focus = activity?.hasWindowFocus() ?: false
+    val snap = state.onActivityForeground(focus)
+    Log.i(
+      TAG,
+      "native_fg focus=${snap.hasWindowFocus} req=${snap.jsRequested} session=${snap.activeSessionId} eff=${snap.isEffectivelyEnabled(currentModuleOrNull() != null)}"
+    )
+  }
+
+  fun onActivityBackground() {
+    val snap = state.onActivityBackground()
+    Log.i(
+      TAG,
+      "native_bg req=${snap.jsRequested} session=${snap.activeSessionId} eff=false tracked=${snap.trackedPressCount}"
+    )
+  }
+
+  fun onWindowFocusChanged(activity: Activity?, hasFocus: Boolean) {
+    val snap = state.onWindowFocusChanged(hasFocus)
+    Log.i(
+      TAG,
+      "native_window_focus hasFocus=$hasFocus fg=${snap.isActivityForeground} req=${snap.jsRequested} session=${snap.activeSessionId} eff=${snap.isEffectivelyEnabled(currentModuleOrNull() != null)}"
+    )
+  }
+
+  fun onActivityDestroyed(activity: Activity?) {
+    val snap = state.onActivityDestroyed()
+    Log.i(
+      TAG,
+      "native_activity_destroyed finishing=${activity?.isFinishing} req=${snap.jsRequested} session=${snap.activeSessionId} eff=false"
+    )
+  }
+
+  fun onModuleDestroyed(module: FieldWattShutterModule) {
     val current = activeModuleRef.get()?.get()
     if (current == null || current === module) {
-      activeModuleRef.set(null)
-      resetState()
+      activeModuleRef.compareAndSet(activeModuleRef.get(), null)
+      val snap = state.onModuleDestroyed()
+      Log.i(TAG, "native_module_destroyed req=${snap.jsRequested} session=${snap.activeSessionId}")
+    } else {
+      Log.i(TAG, "native_module_destroyed_stale_skipped")
     }
   }
 
   fun handleKeyEvent(activity: Activity, event: KeyEvent): Boolean {
-    val keyCode = event.keyCode
-    if (!isSupportedShutterKey(keyCode)) {
-      return false
+    val module = currentModuleOrNull()
+    val moduleReady = module != null
+    val isEditText = activity.currentFocus is EditText
+    val nowMs = SystemClock.uptimeMillis()
+
+    val decision = state.handleKeyEvent(
+      event.action,
+      event.keyCode,
+      event.repeatCount,
+      event.downTime,
+      event.deviceId,
+      nowMs,
+      isEditText,
+      moduleReady
+    )
+
+    if (FieldWattShutterState.isSupportedShutterKey(event.keyCode)) {
+      Log.i(
+        TAG,
+        "native_key t=$nowMs action=${event.action} code=${event.keyCode} rep=${event.repeatCount} down=${event.downTime} dev=${event.deviceId} req=${decision.requestedEnabled} eff=${decision.effectiveEnabled} focus=${activity.hasWindowFocus()} consumed=${decision.consumed} emit=${decision.emit} reason=${decision.reason} session=${decision.sessionId} tracked=${decision.trackedPressCount}"
+      )
     }
 
-    // Never hijack Enter keys while the user is typing in a text input.
-    if ((keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
-      activity.currentFocus is EditText
-    ) {
-      return false
+    if (decision.emit && module != null && decision.sessionId != null) {
+      module.emitHardwareShutter(
+        event.keyCode,
+        event.eventTime,
+        event.deviceId,
+        event.downTime,
+        decision.sessionId
+      )
     }
 
-    if (event.action == KeyEvent.ACTION_DOWN) {
-      if (!enabled) {
-        return false
-      }
-
-      if (event.repeatCount == 0) {
-        val isInitialPress = pressedShutterKeys.add(keyCode)
-        if (isInitialPress) {
-          val module = activeModuleRef.get()?.get()
-          if (module != null) {
-            if (isDebuggable(activity)) {
-              Log.d(TAG, "Dispatching shutter event keyCode=$keyCode deviceId=${event.deviceId}")
-            }
-            module.emitHardwareShutter(keyCode, event.eventTime, event.deviceId)
-          }
-        }
-      }
-      // Consume initial press and held repeats so Android does not change device volume.
-      return true
-    }
-
-    if (event.action == KeyEvent.ACTION_UP) {
-      val wasPressedWhileEnabled = pressedShutterKeys.remove(keyCode)
-      if (wasPressedWhileEnabled || enabled) {
-        if (isDebuggable(activity)) {
-          Log.d(TAG, "Consumed ACTION_UP keyCode=$keyCode")
-        }
-        return true
-      }
-      return false
-    }
-
-    return false
+    return decision.consumed
   }
 }
 
@@ -123,39 +146,66 @@ class FieldWattShutterModule : Module() {
 
     Events("onHardwareShutter")
 
-    Function("setShutterEnabled") { isEnabled: Boolean ->
-      FieldWattShutterBridge.setShutterEnabled(
+    Function("activateShutter") { sessionId: String ->
+      FieldWattShutterBridge.activateSession(
         this@FieldWattShutterModule,
-        isEnabled,
-        appContext.reactContext
+        sessionId,
+        appContext.currentActivity
       )
+    }
+
+    Function("deactivateShutter") { sessionId: String ->
+      FieldWattShutterBridge.deactivateSession(sessionId)
     }
 
     OnCreate {
-      FieldWattShutterBridge.registerModule(this@FieldWattShutterModule)
+      FieldWattShutterBridge.onModuleCreated(this@FieldWattShutterModule, appContext.currentActivity)
+    }
+
+    OnActivityEntersForeground {
+      FieldWattShutterBridge.onActivityForeground(appContext.currentActivity)
     }
 
     OnActivityEntersBackground {
-      FieldWattShutterBridge.resetState(appContext.reactContext)
+      FieldWattShutterBridge.onActivityBackground()
     }
 
     OnActivityDestroys {
-      FieldWattShutterBridge.clearModule(this@FieldWattShutterModule)
+      FieldWattShutterBridge.onActivityDestroyed(appContext.currentActivity)
     }
 
     OnDestroy {
-      FieldWattShutterBridge.clearModule(this@FieldWattShutterModule)
+      FieldWattShutterBridge.onModuleDestroyed(this@FieldWattShutterModule)
     }
   }
 
-  internal fun emitHardwareShutter(keyCode: Int, eventTime: Long, deviceId: Int) {
-    sendEvent(
-      "onHardwareShutter",
-      mapOf(
-        "keyCode" to keyCode,
-        "eventTime" to eventTime.toDouble(),
-        "deviceId" to deviceId
+  internal fun emitHardwareShutter(
+    keyCode: Int,
+    eventTime: Long,
+    deviceId: Int,
+    downTime: Long,
+    sessionId: String
+  ) {
+    try {
+      sendEvent(
+        "onHardwareShutter",
+        mapOf(
+          "keyCode" to keyCode,
+          "eventTime" to eventTime.toDouble(),
+          "deviceId" to deviceId,
+          "downTime" to downTime.toDouble(),
+          "sessionId" to sessionId
+        )
       )
-    )
+      Log.i(
+        "FIELDWATT_SHUTTER_TRACE",
+        "native_emit_ok code=$keyCode down=$downTime dev=$deviceId session=$sessionId"
+      )
+    } catch (t: Throwable) {
+      Log.e(
+        "FIELDWATT_SHUTTER_TRACE",
+        "native_emit_failed code=$keyCode down=$downTime dev=$deviceId session=$sessionId err=${t.message}"
+      )
+    }
   }
 }

@@ -4,6 +4,8 @@ export type HardwareShutterEvent = {
   keyCode: number;
   eventTime: number;
   deviceId: number;
+  downTime: number;
+  sessionId: string;
 };
 
 type FieldWattShutterEvents = {
@@ -11,7 +13,8 @@ type FieldWattShutterEvents = {
 };
 
 declare class FieldWattShutterNativeModule extends NativeModule<FieldWattShutterEvents> {
-  setShutterEnabled(enabled: boolean): void;
+  activateShutter(sessionId: string): boolean;
+  deactivateShutter(sessionId: string): void;
 }
 
 const fieldWattShutterModule =
@@ -21,8 +24,13 @@ export function isHardwareShutterAvailable(): boolean {
   return fieldWattShutterModule !== null;
 }
 
-export function setShutterEnabled(enabled: boolean): void {
-  fieldWattShutterModule?.setShutterEnabled(enabled);
+export function activateShutter(sessionId: string): boolean {
+  if (!fieldWattShutterModule) return false;
+  return Boolean(fieldWattShutterModule.activateShutter(sessionId));
+}
+
+export function deactivateShutter(sessionId: string): void {
+  fieldWattShutterModule?.deactivateShutter(sessionId);
 }
 
 export function addHardwareShutterListener(

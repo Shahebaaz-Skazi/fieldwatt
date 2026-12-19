@@ -1,7 +1,15 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, Image, SafeAreaView, Platform, Dimensions, useWindowDimensions, Linking, AppState } from 'react-native';
+import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, Image, SafeAreaView, Platform, Dimensions, useWindowDimensions, Linking, AppState, Keyboard } from 'react-native';
 import { useLocalSearchParams, useRouter, useIsFocused } from 'expo-router';
-import { addHardwareShutterListener, isHardwareShutterAvailable, setShutterEnabled } from '../../../modules/fieldwatt-shutter/src';
+import { activateShutter, addHardwareShutterListener, deactivateShutter, isHardwareShutterAvailable } from '../../../modules/fieldwatt-shutter/src';
+import { evaluateCaptureGuard, mountHardwareShutterSession, SHUTTER_TRACE_TAG, type ShutterAdapter } from '../../utils/shutterSession';
+
+const nativeShutterAdapter: ShutterAdapter = {
+  isAvailable: isHardwareShutterAvailable,
+  addListener: addHardwareShutterListener,
+  activate: activateShutter,
+  deactivate: deactivateShutter,
+};
 import { getPropertyById, queueReading, updatePropertyStatus } from '../../db/sqlite';
 import { syncOfflineReadings } from '../../services/syncService';
 import api from '../../utils/api';
@@ -68,7 +76,8 @@ export default function PropertyDetailScreen() {
 
   // Custom Watermark Camera States
   const [cameraActive, setCameraActive] = useState(false);
-  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraSessionId, setCameraSessionId] = useState<string | null>(null);
+  const [readySessionId, setReadySessionId] = useState<string | null>(null);
   const [cameraPermissionGranted, setCameraPermissionGranted] = useState(false);
   const [currentTime, setCurrentTime] = useState('');
   const [cameraGps, setCameraGps] = useState('Fetching GPS...');
@@ -164,7 +173,10 @@ export default function PropertyDetailScreen() {
     });
     return () => {
       appStateSubscription.remove();
-      setShutterEnabled(false);
+      openAttemptIdRef.current++;
+      if (cameraSessionIdRef.current) {
+        deactivateShutter(cameraSessionIdRef.current);
+      }
       // Ensure orientation is reset when leaving this screen
       ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
     };
@@ -254,12 +266,15 @@ export default function PropertyDetailScreen() {
           } catch (e) {
             console.warn('Failed to load dimensions:', e);
           }
+          console.log(SHUTTER_TRACE_TAG, 'processing_completed mode=watermarked');
           setPhotoUri(watermarkedUri);
         } else {
+          console.log(SHUTTER_TRACE_TAG, 'processing_completed mode=target_raw');
           console.log('✔ [PREVIEW DIAGNOSTIC] Assigning photoUri (target):', targetUri);
           setPhotoUri(targetUri);
         }
       } catch (err) {
+        console.log(SHUTTER_TRACE_TAG, 'processing_completed mode=fallback_raw');
         console.warn('Watermark burn error, using base photo:', err);
         console.log('✔ [PREVIEW DIAGNOSTIC] Assigning photoUri (fallback raw):', pendingWatermarkUri);
         setPhotoUri(pendingWatermarkUri);
@@ -279,9 +294,13 @@ export default function PropertyDetailScreen() {
   }, [pendingWatermarkUri]);
 
   const isCapturingRef = useRef(false);
-  const captureFnRef = useRef<() => Promise<void> | void>(() => {});
+  const isOpeningCameraRef = useRef(false);
+  const openAttemptIdRef = useRef(0);
+  const sessionCounterRef = useRef(0);
+  const captureFnRef = useRef<(source: 'screen' | 'hardware', eventSessionId?: string | null) => Promise<void> | void>(() => {});
   const cameraActiveRef = useRef(cameraActive);
-  const cameraReadyRef = useRef(cameraReady);
+  const cameraSessionIdRef = useRef<string | null>(cameraSessionId);
+  const readySessionIdRef = useRef<string | null>(readySessionId);
   const cameraPermissionRef = useRef(cameraPermissionGranted);
   const screenFocusedRef = useRef(isScreenFocused);
   const appStateRef = useRef(appState);
@@ -293,7 +312,8 @@ export default function PropertyDetailScreen() {
   const cameraGpsRef = useRef(cameraGps);
 
   cameraActiveRef.current = cameraActive;
-  cameraReadyRef.current = cameraReady;
+  cameraSessionIdRef.current = cameraSessionId;
+  readySessionIdRef.current = readySessionId;
   cameraPermissionRef.current = cameraPermissionGranted;
   screenFocusedRef.current = isScreenFocused;
   appStateRef.current = appState;
@@ -304,9 +324,17 @@ export default function PropertyDetailScreen() {
   currentTimeRef.current = currentTime;
   cameraGpsRef.current = cameraGps;
 
+  useEffect(() => {
+    if (!isScreenFocused || appState !== 'active') {
+      // Cancel any pending camera-opening sequence if screen loses focus or app leaves foreground.
+      openAttemptIdRef.current++;
+    }
+  }, [isScreenFocused, appState]);
+
   const canCaptureWithShutter =
     cameraActive &&
-    cameraReady &&
+    cameraSessionId !== null &&
+    readySessionId === cameraSessionId &&
     cameraPermissionGranted &&
     isScreenFocused &&
     appState === 'active' &&
@@ -316,11 +344,18 @@ export default function PropertyDetailScreen() {
     !submitting;
 
   const closeCamera = async () => {
+    openAttemptIdRef.current++;
+    const closingSession = cameraSessionIdRef.current;
+    if (closingSession) {
+      deactivateShutter(closingSession);
+    }
     cameraActiveRef.current = false;
-    cameraReadyRef.current = false;
-    setShutterEnabled(false);
-    setCameraReady(false);
+    cameraSessionIdRef.current = null;
+    readySessionIdRef.current = null;
+    setCameraSessionId(null);
+    setReadySessionId(null);
     setCameraActive(false);
+    console.log(SHUTTER_TRACE_TAG, `camera_closed session=${closingSession}`);
     try {
       await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
     } catch (e) {
@@ -328,27 +363,35 @@ export default function PropertyDetailScreen() {
     }
   };
 
-  const handleCapture = async () => {
-    if (
-      isCapturingRef.current ||
-      !cameraRef.current ||
-      !cameraActiveRef.current ||
-      !cameraReadyRef.current ||
-      !cameraPermissionRef.current ||
-      !screenFocusedRef.current ||
-      appStateRef.current !== 'active' ||
-      photoUriRef.current ||
-      pendingWatermarkUriRef.current ||
-      watermarkingRef.current ||
-      submittingRef.current
-    ) {
-      if (__DEV__) {
-        console.log('[FieldWattShutter] Capture skipped due to readiness/lock guard');
-      }
+  const handleCapture = async (triggerSource: 'screen' | 'hardware' = 'screen', eventSessionId?: string | null) => {
+    const guard = evaluateCaptureGuard({
+      isCapturing: isCapturingRef.current,
+      hasCameraRef: Boolean(cameraRef.current),
+      cameraActive: cameraActiveRef.current,
+      activeSessionId: cameraSessionIdRef.current,
+      readySessionId: readySessionIdRef.current,
+      permissionGranted: cameraPermissionRef.current,
+      screenFocused: screenFocusedRef.current,
+      appState: appStateRef.current,
+      hasPhotoUri: Boolean(photoUriRef.current),
+      hasPendingWatermark: Boolean(pendingWatermarkUriRef.current),
+      watermarking: watermarkingRef.current,
+      submitting: submittingRef.current,
+      eventSessionId: triggerSource === 'hardware' ? eventSessionId ?? null : undefined,
+    });
+
+    if (!guard.allowed) {
+      console.log(
+        SHUTTER_TRACE_TAG,
+        `capture_rejected source=${triggerSource} reason=${guard.reason} session=${cameraSessionIdRef.current} readySession=${readySessionIdRef.current}`
+      );
       return;
     }
 
+    const activeSession = cameraSessionIdRef.current;
     isCapturingRef.current = true;
+    console.log(SHUTTER_TRACE_TAG, `capture_started source=${triggerSource} session=${activeSession}`);
+
     try {
       // Snapshot the timestamp and GPS at the exact moment of capture
       setCaptureTimestamp(currentTimeRef.current);
@@ -356,15 +399,17 @@ export default function PropertyDetailScreen() {
 
       // Take the raw photo
       const photo = await cameraRef.current.takePictureAsync({ quality: 1.0, skipProcessing: false, exif: false });
-      if (__DEV__) {
-        console.log('[FieldWattShutter] Capture completed');
-      }
+      console.log(SHUTTER_TRACE_TAG, `capture_completed source=${triggerSource} session=${activeSession}`);
 
-      // Close camera & release hardware shutter lock immediately
+      // Deactivate owned shutter session and close camera immediately
+      if (activeSession) {
+        deactivateShutter(activeSession);
+      }
       cameraActiveRef.current = false;
-      cameraReadyRef.current = false;
-      setShutterEnabled(false);
-      setCameraReady(false);
+      cameraSessionIdRef.current = null;
+      readySessionIdRef.current = null;
+      setCameraSessionId(null);
+      setReadySessionId(null);
       setCameraActive(false);
       try {
         await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
@@ -372,6 +417,7 @@ export default function PropertyDetailScreen() {
 
       setPendingWatermarkUri(photo.uri);
     } catch (err) {
+      console.log(SHUTTER_TRACE_TAG, `capture_failed source=${triggerSource} session=${activeSession}`);
       console.error('Capture failed:', err);
       showAlert('Capture Error', 'Failed to take photo. Please try again.');
     } finally {
@@ -382,46 +428,55 @@ export default function PropertyDetailScreen() {
   captureFnRef.current = handleCapture;
 
   useEffect(() => {
-    if (!canCaptureWithShutter || !isHardwareShutterAvailable()) {
-      setShutterEnabled(false);
-      if (__DEV__ && isHardwareShutterAvailable()) {
-        console.log('[FieldWattShutter] Shutter disabled (inactive/not-ready)');
-      }
+    if (!canCaptureWithShutter || !cameraSessionId) {
+      console.log(
+        SHUTTER_TRACE_TAG,
+        `js_shutter_disarmed active=${cameraActive} session=${cameraSessionId} readySession=${readySessionId} focused=${isScreenFocused} appState=${appState} nativeAvail=${isHardwareShutterAvailable()}`
+      );
       return;
     }
 
-    setShutterEnabled(true);
-    if (__DEV__) {
-      console.log('[FieldWattShutter] Shutter enabled and listener registered');
-    }
-
-    const subscription = addHardwareShutterListener((event) => {
-      if (__DEV__) {
-        console.log(`[FieldWattShutter] Event received keyCode=${event.keyCode} deviceId=${event.deviceId}`);
-      }
-      captureFnRef.current();
+    const mountedSessionId = cameraSessionId;
+    const { cleanup } = mountHardwareShutterSession({
+      sessionId: mountedSessionId,
+      adapter: nativeShutterAdapter,
+      isSessionCurrent: (sid) => cameraActiveRef.current && cameraSessionIdRef.current === sid,
+      onShutter: (event) => {
+        captureFnRef.current('hardware', event.sessionId);
+      },
     });
 
-    return () => {
-      subscription.remove();
-      setShutterEnabled(false);
-      if (__DEV__) {
-        console.log('[FieldWattShutter] Shutter listener cleaned up and disabled');
-      }
-    };
-  }, [canCaptureWithShutter]);
+    return cleanup;
+  }, [canCaptureWithShutter, cameraSessionId]);
 
   const handleCapturePhoto = async () => {
+    if (isOpeningCameraRef.current || cameraActiveRef.current) {
+      console.log(SHUTTER_TRACE_TAG, 'camera_open_ignored_already_opening_or_active');
+      return;
+    }
+
+    Keyboard.dismiss();
+    isOpeningCameraRef.current = true;
+    const attemptId = ++openAttemptIdRef.current;
+
+    const isOpenCancelled = () =>
+      openAttemptIdRef.current !== attemptId ||
+      !screenFocusedRef.current ||
+      appStateRef.current !== 'active';
+
     try {
       const { status } = await Camera.requestCameraPermissionsAsync();
+      if (isOpenCancelled()) {
+        console.log(SHUTTER_TRACE_TAG, 'camera_open_aborted_after_permission');
+        return;
+      }
       if (status !== 'granted') {
         setCameraPermissionGranted(false);
         showAlert('Camera Permission Required', 'We need access to the camera to document the reading.');
         return;
       }
       setCameraPermissionGranted(true);
-      setCameraReady(false);
-      
+
       // Lock orientation based on status code
       try {
         if (statusCode === 'reading_taken') {
@@ -431,18 +486,38 @@ export default function PropertyDetailScreen() {
           console.log('Locking orientation to PORTRAIT_UP for door locked/other photo.');
           await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
         }
+        if (isOpenCancelled()) {
+          ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+          console.log(SHUTTER_TRACE_TAG, 'camera_open_aborted_after_orientation');
+          return;
+        }
         // Wait for Android to finish the rotation transition before mounting CameraView
         await new Promise(resolve => setTimeout(resolve, 350));
       } catch (orientationErr) {
         console.warn('Orientation lock failed on this device, opening camera anyway:', orientationErr);
       }
-      
+
+      if (isOpenCancelled()) {
+        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+        console.log(SHUTTER_TRACE_TAG, 'camera_open_aborted_before_mount');
+        return;
+      }
+
+      const nextSessionId = `cam_${++sessionCounterRef.current}_${Date.now()}`;
+      cameraActiveRef.current = true;
+      cameraSessionIdRef.current = nextSessionId;
+      readySessionIdRef.current = null;
+      setCameraSessionId(nextSessionId);
+      setReadySessionId(null);
       setZoom(0);
       zoomOffset.current = 0;
       setCameraActive(true);
+      console.log(SHUTTER_TRACE_TAG, `camera_opened session=${nextSessionId}`);
     } catch (err) {
       console.error('Failed to request camera permission:', err);
       showAlert('Camera Error', 'Could not open the camera. Please try again.');
+    } finally {
+      isOpeningCameraRef.current = false;
     }
   };
 
@@ -630,11 +705,21 @@ export default function PropertyDetailScreen() {
         <GestureDetector gesture={pinchGesture}>
           <View style={{ flex: 1, width: '100%', height: '100%' }}>
             <CameraView
+              key={cameraSessionId || 'camera'}
               style={{ flex: 1 }}
               ref={cameraRef}
               facing="back"
               zoom={zoom}
-              onCameraReady={() => setCameraReady(true)}
+              onCameraReady={() => {
+                const mountedSession = cameraSessionId;
+                if (mountedSession && cameraSessionIdRef.current === mountedSession) {
+                  readySessionIdRef.current = mountedSession;
+                  setReadySessionId(mountedSession);
+                  console.log(SHUTTER_TRACE_TAG, `camera_ready session=${mountedSession}`);
+                } else {
+                  console.log(SHUTTER_TRACE_TAG, `camera_ready_ignored_stale mounted=${mountedSession} current=${cameraSessionIdRef.current}`);
+                }
+              }}
             />
 
             {/* Watermark overlay — visible while shooting, visual only */}
@@ -675,7 +760,7 @@ export default function PropertyDetailScreen() {
 
           <TouchableOpacity
             style={styles.shutterButton}
-            onPress={handleCapture}
+            onPress={() => handleCapture('screen')}
           >
             <View style={styles.shutterButtonInner} />
           </TouchableOpacity>
