@@ -3,13 +3,13 @@
 !/agent-mobile
 !/agent-mobile/**
 
-# Re-apply standard ignores inside agent-mobile
-node_modules/
-.expo/
-dist/
-web-build/
-android/
-ios/
+# Re-apply standard ignores inside agent-mobile without touching modules/*/android
+/agent-mobile/node_modules/
+/agent-mobile/.expo/
+/agent-mobile/dist/
+/agent-mobile/web-build/
+/agent-mobile/android/
+/agent-mobile/ios/
 .kotlin/
 expo-env.d.ts
 *.tsbuildinfo

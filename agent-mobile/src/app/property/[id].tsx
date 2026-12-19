@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, Image, SafeAreaView, Platform, Dimensions, useWindowDimensions, Linking, DeviceEventEmitter, NativeModules } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, Image, SafeAreaView, Platform, Dimensions, useWindowDimensions, Linking, AppState } from 'react-native';
+import { useLocalSearchParams, useRouter, useIsFocused } from 'expo-router';
+import { addHardwareShutterListener, isHardwareShutterAvailable, setShutterEnabled } from '../../../modules/fieldwatt-shutter/src';
 import { getPropertyById, queueReading, updatePropertyStatus } from '../../db/sqlite';
 import { syncOfflineReadings } from '../../services/syncService';
 import api from '../../utils/api';
@@ -38,7 +39,9 @@ const showAlert = (title: string, message: string) => {
 export default function PropertyDetailScreen() {
   const { id } = useLocalSearchParams();
   const router = useRouter();
+  const isScreenFocused = useIsFocused();
   const { width, height } = useWindowDimensions();
+  const [appState, setAppState] = useState(AppState.currentState);
 
   const [property, setProperty] = useState<any>(() => {
     // Sync pre-populate from shared memory store to prevent blank screens immediately
@@ -65,6 +68,8 @@ export default function PropertyDetailScreen() {
 
   // Custom Watermark Camera States
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraPermissionGranted, setCameraPermissionGranted] = useState(false);
   const [currentTime, setCurrentTime] = useState('');
   const [cameraGps, setCameraGps] = useState('Fetching GPS...');
   const cameraRef = useRef<any>(null);
@@ -154,16 +159,12 @@ export default function PropertyDetailScreen() {
   }, [id]);
 
   useEffect(() => {
-    if (Platform.OS === 'android') {
-      ImagePicker.getPendingResultAsync()
-        .then((pending) => {
-          if (pending && !('code' in pending) && !pending.canceled && pending.assets?.length) {
-            applyExternalPhoto(pending.assets[0].uri);
-          }
-        })
-        .catch(() => {});
-    }
+    const appStateSubscription = AppState.addEventListener('change', (nextState) => {
+      setAppState(nextState);
+    });
     return () => {
+      appStateSubscription.remove();
+      setShutterEnabled(false);
       // Ensure orientation is reset when leaving this screen
       ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
     };
@@ -278,9 +279,47 @@ export default function PropertyDetailScreen() {
   }, [pendingWatermarkUri]);
 
   const isCapturingRef = useRef(false);
-  const captureFnRef = useRef<() => void>(() => {});
+  const captureFnRef = useRef<() => Promise<void> | void>(() => {});
+  const cameraActiveRef = useRef(cameraActive);
+  const cameraReadyRef = useRef(cameraReady);
+  const cameraPermissionRef = useRef(cameraPermissionGranted);
+  const screenFocusedRef = useRef(isScreenFocused);
+  const appStateRef = useRef(appState);
+  const photoUriRef = useRef(photoUri);
+  const pendingWatermarkUriRef = useRef(pendingWatermarkUri);
+  const watermarkingRef = useRef(watermarking);
+  const submittingRef = useRef(submitting);
+  const currentTimeRef = useRef(currentTime);
+  const cameraGpsRef = useRef(cameraGps);
+
+  cameraActiveRef.current = cameraActive;
+  cameraReadyRef.current = cameraReady;
+  cameraPermissionRef.current = cameraPermissionGranted;
+  screenFocusedRef.current = isScreenFocused;
+  appStateRef.current = appState;
+  photoUriRef.current = photoUri;
+  pendingWatermarkUriRef.current = pendingWatermarkUri;
+  watermarkingRef.current = watermarking;
+  submittingRef.current = submitting;
+  currentTimeRef.current = currentTime;
+  cameraGpsRef.current = cameraGps;
+
+  const canCaptureWithShutter =
+    cameraActive &&
+    cameraReady &&
+    cameraPermissionGranted &&
+    isScreenFocused &&
+    appState === 'active' &&
+    !photoUri &&
+    !pendingWatermarkUri &&
+    !watermarking &&
+    !submitting;
 
   const closeCamera = async () => {
+    cameraActiveRef.current = false;
+    cameraReadyRef.current = false;
+    setShutterEnabled(false);
+    setCameraReady(false);
     setCameraActive(false);
     try {
       await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
@@ -289,22 +328,43 @@ export default function PropertyDetailScreen() {
     }
   };
 
-  const triggerCameraCapture = async () => {
-    if (isCapturingRef.current || !cameraRef.current) return;
+  const handleCapture = async () => {
+    if (
+      isCapturingRef.current ||
+      !cameraRef.current ||
+      !cameraActiveRef.current ||
+      !cameraReadyRef.current ||
+      !cameraPermissionRef.current ||
+      !screenFocusedRef.current ||
+      appStateRef.current !== 'active' ||
+      photoUriRef.current ||
+      pendingWatermarkUriRef.current ||
+      watermarkingRef.current ||
+      submittingRef.current
+    ) {
+      if (__DEV__) {
+        console.log('[FieldWattShutter] Capture skipped due to readiness/lock guard');
+      }
+      return;
+    }
+
     isCapturingRef.current = true;
     try {
       // Snapshot the timestamp and GPS at the exact moment of capture
-      setCaptureTimestamp(currentTime);
-      setCaptureGps(cameraGps);
+      setCaptureTimestamp(currentTimeRef.current);
+      setCaptureGps(cameraGpsRef.current);
 
       // Take the raw photo
       const photo = await cameraRef.current.takePictureAsync({ quality: 1.0, skipProcessing: false, exif: false });
-      console.log('✔ Raw photo captured:', photo.uri);
+      if (__DEV__) {
+        console.log('[FieldWattShutter] Capture completed');
+      }
 
       // Close camera & release hardware shutter lock immediately
-      if (Platform.OS === 'android') {
-        NativeModules.HardwareShutter?.setEnabled?.(false);
-      }
+      cameraActiveRef.current = false;
+      cameraReadyRef.current = false;
+      setShutterEnabled(false);
+      setCameraReady(false);
       setCameraActive(false);
       try {
         await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
@@ -319,41 +379,48 @@ export default function PropertyDetailScreen() {
     }
   };
 
-  captureFnRef.current = triggerCameraCapture;
+  captureFnRef.current = handleCapture;
 
   useEffect(() => {
-    if (!cameraActive) {
-      if (Platform.OS === 'android') {
-        NativeModules.HardwareShutter?.setEnabled?.(false);
+    if (!canCaptureWithShutter || !isHardwareShutterAvailable()) {
+      setShutterEnabled(false);
+      if (__DEV__ && isHardwareShutterAvailable()) {
+        console.log('[FieldWattShutter] Shutter disabled (inactive/not-ready)');
       }
       return;
     }
 
-    isCapturingRef.current = false;
-    if (Platform.OS === 'android') {
-      NativeModules.HardwareShutter?.setEnabled?.(true);
+    setShutterEnabled(true);
+    if (__DEV__) {
+      console.log('[FieldWattShutter] Shutter enabled and listener registered');
     }
 
-    // Ponytail: Bluetooth selfie sticks trigger Android hardware volume/camera/enter keys
-    const subscription = DeviceEventEmitter.addListener('onHardwareShutter', () => {
+    const subscription = addHardwareShutterListener((event) => {
+      if (__DEV__) {
+        console.log(`[FieldWattShutter] Event received keyCode=${event.keyCode} deviceId=${event.deviceId}`);
+      }
       captureFnRef.current();
     });
 
     return () => {
       subscription.remove();
-      if (Platform.OS === 'android') {
-        NativeModules.HardwareShutter?.setEnabled?.(false);
+      setShutterEnabled(false);
+      if (__DEV__) {
+        console.log('[FieldWattShutter] Shutter listener cleaned up and disabled');
       }
     };
-  }, [cameraActive]);
+  }, [canCaptureWithShutter]);
 
   const handleCapturePhoto = async () => {
     try {
       const { status } = await Camera.requestCameraPermissionsAsync();
       if (status !== 'granted') {
+        setCameraPermissionGranted(false);
         showAlert('Camera Permission Required', 'We need access to the camera to document the reading.');
         return;
       }
+      setCameraPermissionGranted(true);
+      setCameraReady(false);
       
       // Lock orientation based on status code
       try {
@@ -379,59 +446,6 @@ export default function PropertyDetailScreen() {
     }
   };
 
-  const applyExternalPhoto = (selectedUri: string) => {
-    // Timestamp snapshot immediately
-    const d = new Date();
-    const ts = `${String(d.getDate()).padStart(2,'0')}-${String(d.getMonth()+1).padStart(2,'0')}-${d.getFullYear()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
-    setCaptureTimestamp(ts);
-
-    // Fast non-blocking GPS snapshot
-    (async () => {
-      try {
-        const lastLoc = await Location.getLastKnownPositionAsync();
-        if (lastLoc) {
-          setCaptureGps(`${lastLoc.coords.latitude.toFixed(6)}, ${lastLoc.coords.longitude.toFixed(6)}`);
-        } else {
-          const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Low });
-          setCaptureGps(`${loc.coords.latitude.toFixed(6)}, ${loc.coords.longitude.toFixed(6)}`);
-        }
-      } catch (e) {
-        setCaptureGps('GPS Unavailable');
-      }
-    })();
-
-    // Feed into watermark pipeline immediately
-    setPendingWatermarkUri(selectedUri);
-  };
-
-  const handleLaunchSystemCamera = async () => {
-    try {
-      const { status } = await ImagePicker.requestCameraPermissionsAsync();
-      if (status !== 'granted') {
-        showAlert('Camera Permission Required', 'We need access to the camera to document the reading.');
-        return;
-      }
-
-      if (cameraActive) {
-        setCameraActive(false);
-        ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
-      }
-
-      const result = await ImagePicker.launchCameraAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
-        quality: 1.0,
-        allowsEditing: false,
-        exif: false,
-      });
-
-      if (result.canceled || !result.assets || result.assets.length === 0) return;
-      applyExternalPhoto(result.assets[0].uri);
-    } catch (err) {
-      console.error('System camera failed:', err);
-      showAlert('Camera Error', 'Could not open phone camera. Please try again.');
-    }
-  };
-
   const handlePickFromGallery = async () => {
     try {
       const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -447,7 +461,31 @@ export default function PropertyDetailScreen() {
       });
 
       if (result.canceled || !result.assets || result.assets.length === 0) return;
-      applyExternalPhoto(result.assets[0].uri);
+
+      const selectedUri = result.assets[0].uri;
+
+      // Timestamp snapshot immediately
+      const d = new Date();
+      const ts = `${String(d.getDate()).padStart(2,'0')}-${String(d.getMonth()+1).padStart(2,'0')}-${d.getFullYear()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+      setCaptureTimestamp(ts);
+
+      // Fast non-blocking GPS snapshot
+      (async () => {
+        try {
+          const lastLoc = await Location.getLastKnownPositionAsync();
+          if (lastLoc) {
+            setCaptureGps(`${lastLoc.coords.latitude.toFixed(6)}, ${lastLoc.coords.longitude.toFixed(6)}`);
+          } else {
+            const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Low });
+            setCaptureGps(`${loc.coords.latitude.toFixed(6)}, ${loc.coords.longitude.toFixed(6)}`);
+          }
+        } catch (e) {
+          setCaptureGps('GPS Unavailable');
+        }
+      })();
+
+      // Feed into watermark pipeline immediately
+      setPendingWatermarkUri(selectedUri);
     } catch (err) {
       console.error('Gallery pick failed:', err);
       showAlert('Gallery Error', 'Could not open gallery. Please try again.');
@@ -596,6 +634,7 @@ export default function PropertyDetailScreen() {
               ref={cameraRef}
               facing="back"
               zoom={zoom}
+              onCameraReady={() => setCameraReady(true)}
             />
 
             {/* Watermark overlay — visible while shooting, visual only */}
@@ -626,24 +665,6 @@ export default function PropertyDetailScreen() {
         </GestureDetector>
 
         {/* Shutter controls */}
-        {!(Platform.OS === 'android' && NativeModules.HardwareShutter?.setEnabled) && (
-          <TextInput
-            autoFocus
-            showSoftInputOnFocus={false}
-            blurOnSubmit={false}
-            value=""
-            onChangeText={(txt) => {
-              if (txt.includes(' ')) triggerCameraCapture();
-            }}
-            onSubmitEditing={triggerCameraCapture}
-            onKeyPress={(e) => {
-              if (e.nativeEvent.key === 'Enter' || e.nativeEvent.key === ' ') {
-                triggerCameraCapture();
-              }
-            }}
-            style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }}
-          />
-        )}
         <View style={styles.cameraControls}>
           <TouchableOpacity
             style={styles.cancelCameraButton}
@@ -654,17 +675,12 @@ export default function PropertyDetailScreen() {
 
           <TouchableOpacity
             style={styles.shutterButton}
-            onPress={triggerCameraCapture}
+            onPress={handleCapture}
           >
             <View style={styles.shutterButtonInner} />
           </TouchableOpacity>
           
-          <TouchableOpacity
-            style={styles.cancelCameraButton}
-            onPress={handleLaunchSystemCamera}
-          >
-            <Text style={styles.cancelCameraText}>Phone Cam</Text>
-          </TouchableOpacity>
+          <View style={{ width: 60 }} />
         </View>
       </View>
     );
@@ -889,7 +905,7 @@ export default function PropertyDetailScreen() {
                 <View style={styles.photoUploadBox}>
                   <Text style={{ fontSize: 24, marginBottom: 8 }}>📷</Text>
                   <Text style={[styles.photoUploadText, { marginBottom: 16 }]}>Add Verification Photo</Text>
-                  <View style={{ flexDirection: 'row', gap: 10, width: '100%' }}>
+                  <View style={{ flexDirection: 'row', gap: 12, width: '100%' }}>
                     <TouchableOpacity
                       onPress={handleCapturePhoto}
                       style={[styles.photoActionBtn, { flex: 1, backgroundColor: '#111827' }]}
@@ -898,20 +914,13 @@ export default function PropertyDetailScreen() {
                       <Text style={[styles.photoActionBtnText, { color: '#fff' }]}>Camera</Text>
                     </TouchableOpacity>
                     <TouchableOpacity
-                      onPress={handleLaunchSystemCamera}
-                      style={[styles.photoActionBtn, { flex: 1, backgroundColor: '#1d4ed8' }]}
+                      onPress={handlePickFromGallery}
+                      style={[styles.photoActionBtn, { flex: 1, backgroundColor: '#f3f4f6', borderWidth: 1, borderColor: '#d1d5db' }]}
                     >
-                      <Text style={{ fontSize: 18 }}>🤳</Text>
-                      <Text style={[styles.photoActionBtnText, { color: '#fff' }]}>Stick Cam</Text>
+                      <Text style={{ fontSize: 18 }}>🖼️</Text>
+                      <Text style={[styles.photoActionBtnText, { color: '#374151' }]}>Gallery</Text>
                     </TouchableOpacity>
                   </View>
-                  <TouchableOpacity
-                    onPress={handlePickFromGallery}
-                    style={[styles.photoActionBtn, { width: '100%', marginTop: 10, flexDirection: 'row', backgroundColor: '#f3f4f6', borderWidth: 1, borderColor: '#d1d5db' }]}
-                  >
-                    <Text style={{ fontSize: 18 }}>🖼️</Text>
-                    <Text style={[styles.photoActionBtnText, { color: '#374151' }]}>Gallery</Text>
-                  </TouchableOpacity>
                 </View>
               )}
             </View>

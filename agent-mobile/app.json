@@ -23,7 +23,8 @@
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.fieldeatt.agent"
+      "package": "com.fieldeatt.agent",
+      "versionCode": 2
     },
     "web": {
       "output": "single",
@@ -57,7 +58,7 @@
           "photosPermission": "Allow FieldWatt to select photos from your gallery for meter readings."
         }
       ],
-      "./plugins/withVolumeShutter"
+      "./plugins/withFieldWattShutter"
     ],
     "experiments": {
       "typedRoutes": true,
@@ -70,7 +71,7 @@
       }
     },
     "owner": "shahebaaz",
-    "runtimeVersion": "1.0.0",
+    "runtimeVersion": "1.1.0",
     "updates": {
       "enabled": true,
       "checkAutomatically": "ON_LOAD",
