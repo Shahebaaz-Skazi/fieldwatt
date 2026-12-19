@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, Image, SafeAreaView, Platform, Dimensions, useWindowDimensions, Linking } from 'react-native';
+import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, Image, SafeAreaView, Platform, Dimensions, useWindowDimensions, Linking, DeviceEventEmitter, NativeModules } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { getPropertyById, queueReading, updatePropertyStatus } from '../../db/sqlite';
 import { syncOfflineReadings } from '../../services/syncService';
@@ -268,6 +268,9 @@ export default function PropertyDetailScreen() {
     };
   }, [pendingWatermarkUri]);
 
+  const isCapturingRef = useRef(false);
+  const captureFnRef = useRef<() => void>(() => {});
+
   const closeCamera = async () => {
     setCameraActive(false);
     try {
@@ -276,6 +279,64 @@ export default function PropertyDetailScreen() {
       console.warn('Failed to lock orientation on camera close:', e);
     }
   };
+
+  const triggerCameraCapture = async () => {
+    if (isCapturingRef.current || !cameraRef.current) return;
+    isCapturingRef.current = true;
+    try {
+      // Snapshot the timestamp and GPS at the exact moment of capture
+      setCaptureTimestamp(currentTime);
+      setCaptureGps(cameraGps);
+
+      // Take the raw photo
+      const photo = await cameraRef.current.takePictureAsync({ quality: 1.0, skipProcessing: false, exif: false });
+      console.log('✔ Raw photo captured:', photo.uri);
+
+      // Close camera & release hardware shutter lock immediately
+      if (Platform.OS === 'android') {
+        NativeModules.HardwareShutter?.setEnabled?.(false);
+      }
+      setCameraActive(false);
+      try {
+        await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
+      } catch (e) {}
+
+      setPendingWatermarkUri(photo.uri);
+    } catch (err) {
+      console.error('Capture failed:', err);
+      showAlert('Capture Error', 'Failed to take photo. Please try again.');
+    } finally {
+      isCapturingRef.current = false;
+    }
+  };
+
+  captureFnRef.current = triggerCameraCapture;
+
+  useEffect(() => {
+    if (!cameraActive) {
+      if (Platform.OS === 'android') {
+        NativeModules.HardwareShutter?.setEnabled?.(false);
+      }
+      return;
+    }
+
+    isCapturingRef.current = false;
+    if (Platform.OS === 'android') {
+      NativeModules.HardwareShutter?.setEnabled?.(true);
+    }
+
+    // Ponytail: Bluetooth selfie sticks trigger Android hardware volume/camera/enter keys
+    const subscription = DeviceEventEmitter.addListener('onHardwareShutter', () => {
+      captureFnRef.current();
+    });
+
+    return () => {
+      subscription.remove();
+      if (Platform.OS === 'android') {
+        NativeModules.HardwareShutter?.setEnabled?.(false);
+      }
+    };
+  }, [cameraActive]);
 
   const handleCapturePhoto = async () => {
     try {
@@ -537,30 +598,7 @@ export default function PropertyDetailScreen() {
 
           <TouchableOpacity
             style={styles.shutterButton}
-            onPress={async () => {
-              try {
-                if (cameraRef.current) {
-                  // Snapshot the timestamp and GPS at the exact moment of capture
-                  setCaptureTimestamp(currentTime);
-                  setCaptureGps(cameraGps);
-                  
-                  // Take the raw photo
-                  const photo = await cameraRef.current.takePictureAsync({ quality: 1.0, skipProcessing: false, exif: false });
-                  console.log('✔ Raw photo captured:', photo.uri);
-
-                  // Close camera
-                  setCameraActive(false);
-                  try {
-                    await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
-                  } catch (e) {}
-                  
-                  setPendingWatermarkUri(photo.uri);
-                }
-              } catch (err) {
-                console.error('Capture failed:', err);
-                showAlert('Capture Error', 'Failed to take photo. Please try again.');
-              }
-            }}
+            onPress={triggerCameraCapture}
           >
             <View style={styles.shutterButtonInner} />
           </TouchableOpacity>

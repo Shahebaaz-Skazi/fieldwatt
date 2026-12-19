@@ -56,7 +56,8 @@
         {
           "photosPermission": "Allow FieldWatt to select photos from your gallery for meter readings."
         }
-      ]
+      ],
+      "./plugins/withVolumeShutter"
     ],
     "experiments": {
       "typedRoutes": true,
