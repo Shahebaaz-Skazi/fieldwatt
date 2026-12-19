@@ -1,0 +1,22 @@
+# Ignore monorepo siblings, datasets, zips, and exports from EAS mobile uploads
+/*
+!/agent-mobile
+!/agent-mobile/**
+
+# Re-apply standard ignores inside agent-mobile
+node_modules/
+.expo/
+dist/
+web-build/
+android/
+ios/
+.kotlin/
+expo-env.d.ts
+*.tsbuildinfo
+*.log
+*.db
+*.sqlite
+**/.env
+**/.env.*
+**/.DS_Store
+Thumbs.db
